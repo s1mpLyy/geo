@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- FIX: `ConvexHull` checks the ring that quickhull returns, and rebuilds it with a monotone chain if it is not strictly convex. Quickhull picks the farthest point from a line with inexact arithmetic, so for coordinates of very different magnitudes it could return a ring that was not convex, or panic when the distance overflowed. It could also keep a point in the middle of an edge of the hull when several points were equally far from a line, which happens with integer or gridded coordinates.
+  - <https://github.com/georust/geo/issues/531>
+  - <https://github.com/georust/geo/issues/1566>
 - FIX: `ChamberlainDuquetteArea` now subtracts the area of a polygon's holes whatever their winding order. Previously, a hole wound opposite to the exterior was added.
   - <https://github.com/georust/geo/issues/1657>
 - FIX: `triangle_winding_order` uses the robust orientation predicate, so it agrees with `Winding::winding_order`. It used to return `Some(Clockwise)` for some degenerate triangles, such as one with two identical vertices, and could get the winding of a nearly collinear triangle wrong.

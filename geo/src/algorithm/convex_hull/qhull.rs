@@ -113,11 +113,88 @@ where
         let (points, _) = partition_slice(points, |p| is_ccw(max.coord(), min.coord(), p.coord()));
         hull_set(max, min, points, &mut hull);
     }
+    let max_pos = hull.len();
     hull.push(max);
     let (points, _) = partition_slice(points, |p| is_ccw(min.coord(), max.coord(), p.coord()));
     hull_set(min, max, points, &mut hull);
     hull.push(min);
-    hull
+
+    // `hull_set` splits its points with an exact predicate, so it never drops
+    // a vertex of the hull. But it picks the farthest point with inexact
+    // arithmetic, and can keep a point that is not a vertex. That is rare, so
+    // check the ring, and only rebuild it if the check fails.
+    if is_strictly_convex(&hull, max_pos) {
+        hull
+    } else {
+        monotone_chain(hull)
+    }
+}
+
+/// Whether `ring` is a strictly convex counter-clockwise ring.
+///
+/// `ring` is not closed. It runs from the point after the leftmost one to the
+/// rightmost one, at `max_pos`, and back to the leftmost one, which is last.
+fn is_strictly_convex<T, P>(ring: &[P], max_pos: usize) -> bool
+where
+    T: GeoNum,
+    P: HasCoord<T>,
+{
+    let len = ring.len();
+    if len < 3 {
+        // only the least and greatest points: the input is collinear
+        return true;
+    }
+    let coord = |i: usize| ring[i % len].coord();
+    // A ring that turns left at every point can still wind around more than
+    // once. It cannot if it also goes right and then left only once.
+    (0..len).all(|i| is_ccw(coord(i), coord(i + 1), coord(i + 2)))
+        && (0..=max_pos).all(|i| coord(i + len - 1).x <= coord(i).x)
+        && (max_pos + 1..len).all(|i| coord(i - 1).x >= coord(i).x)
+}
+
+/// Andrew's monotone chain algorithm. It only needs a sort and the exact
+/// orientation predicate.
+///
+/// Returns the hull in the same layout as [`quick_hull_kernel`].
+fn monotone_chain<T, P>(mut points: Vec<P>) -> Vec<P>
+where
+    T: GeoNum,
+    P: HasCoord<T> + Copy,
+{
+    // `lex_cmp` puts -0.0 before 0.0, which would not sort points with the
+    // same x by their y
+    let cmp = |a: T, b: T| a.partial_cmp(&b).unwrap_or_else(|| a.total_cmp(&b));
+    points.sort_unstable_by(|p, q| {
+        let (p, q) = (p.coord(), q.coord());
+        cmp(p.x, q.x).then_with(|| cmp(p.y, q.y))
+    });
+    points.dedup_by(|p, q| p.coord() == q.coord());
+
+    let mut ring: Vec<P> = Vec::with_capacity(points.len() + 1);
+    let push = |ring: &mut Vec<P>, chain_start: usize, p: P| {
+        while ring.len() > chain_start + 1
+            && !is_ccw(
+                ring[ring.len() - 2].coord(),
+                ring[ring.len() - 1].coord(),
+                p.coord(),
+            )
+        {
+            ring.pop();
+        }
+        ring.push(p);
+    };
+    // from the least point to the greatest one
+    for p in &points {
+        push(&mut ring, 0, *p);
+    }
+    // and back to the least point
+    let upper_start = ring.len() - 1;
+    for p in points.iter().rev().skip(1) {
+        push(&mut ring, upper_start, *p);
+    }
+    // the least point is both first and last: keep the last one
+    ring.remove(0);
+    ring
 }
 
 /// Recursively calculate the convex hull of a subset of points
@@ -142,20 +219,31 @@ where
         y: p_b.coord().x - p_a.coord().x,
     };
 
-    let furthest_idx = set
-        .iter()
-        .map(|pt| {
-            let c = pt.coord();
-            let p_diff = coord! {
-                x: c.x - p_a.coord().x,
-                y: c.y - p_a.coord().y,
-            };
-            p_orth.x * p_diff.x + p_orth.y * p_diff.y
-        })
-        .enumerate()
-        .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
-        .unwrap()
-        .0;
+    // Points at the same distance are on a line parallel to a-b, and only the
+    // first and last of them are vertices of the hull, so break ties with
+    // `lex_cmp`. The distance can be NaN if the products overflow: such a
+    // point is only picked if it is the first one.
+    let distance = |c: Coord<T>| {
+        let p_diff = coord! {
+            x: c.x - p_a.coord().x,
+            y: c.y - p_a.coord().y,
+        };
+        p_orth.x * p_diff.x + p_orth.y * p_diff.y
+    };
+    let mut furthest_idx = 0;
+    let mut furthest_coord = set[0].coord();
+    let mut furthest_distance = distance(furthest_coord);
+    for (idx, pt) in set.iter().enumerate().skip(1) {
+        let c = pt.coord();
+        let d = distance(c);
+        if d > furthest_distance
+            || (d == furthest_distance && lex_cmp(&c, &furthest_coord) != Ordering::Less)
+        {
+            furthest_idx = idx;
+            furthest_coord = c;
+            furthest_distance = d;
+        }
+    }
 
     // move element at furthest_idx from set into hull
     let furthest_point = swap_with_first_and_remove(&mut set, furthest_idx);
@@ -308,5 +396,110 @@ mod test {
         let mut v: Vec<_> = initial.iter().map(|e| coord! { x: e.0, y: e.1 }).collect();
         let res = quick_hull(&mut v);
         assert!(res.is_strictly_ccw_convex());
+    }
+
+    #[test]
+    fn quick_hull_tied_farthest_points() {
+        // (-8, -5), (5, -5) and (6, -5) are equally far from the line between
+        // the least and greatest points. Output should not contain (5, -5).
+        let initial = [
+            (-6, 9),
+            (6, -5),
+            (7, -4),
+            (-3, 2),
+            (-5, 1),
+            (-10, -4),
+            (5, -5),
+            (-8, -5),
+            (-8, 9),
+        ];
+        let correct = [
+            (-8, -5),
+            (6, -5),
+            (7, -4),
+            (-6, 9),
+            (-8, 9),
+            (-10, -4),
+            (-8, -5),
+        ];
+        let mut v: Vec<_> = initial.iter().map(|e| coord! { x: e.0, y: e.1 }).collect();
+        let v_correct: Vec<_> = correct.iter().map(|e| coord! { x: e.0, y: e.1 }).collect();
+        let res = quick_hull(&mut v);
+        assert_eq!(res.0, v_correct);
+    }
+
+    #[test]
+    // https://github.com/georust/geo/issues/1566
+    fn quick_hull_inexact_farthest_point() {
+        // (0, 1) is inside the hull, but rounding makes it look as far from
+        // the line between the least and greatest points as (0, 0)
+        let initial = [
+            (0.0, 0.0),
+            (-1.0, 9150170671525436.0),
+            (63.0, 0.0),
+            (0.0, 1.0),
+        ];
+        let correct = [
+            (0.0, 0.0),
+            (63.0, 0.0),
+            (-1.0, 9150170671525436.0),
+            (0.0, 0.0),
+        ];
+        let mut v: Vec<_> = initial.iter().map(|e| coord! { x: e.0, y: e.1 }).collect();
+        let v_correct: Vec<_> = correct.iter().map(|e| coord! { x: e.0, y: e.1 }).collect();
+        assert_eq!(quick_hull_indices(&v), [0, 2, 1, 0]);
+        let res = quick_hull(&mut v);
+        assert_eq!(res.0, v_correct);
+    }
+
+    #[test]
+    // https://github.com/georust/geo/issues/531
+    fn quick_hull_overflowing_distance() {
+        // the distance from the line between the first two points of the
+        // hull overflows `f32`, and is NaN for the last point
+        let initial: [(f32, f32); 4] = [
+            (-26711958.0, 2.01e-29),
+            (2.6852479e-6, -26711958.0),
+            (-26711958.0, -26711958.0),
+            (-9.624178e30, -9.6242016e30),
+        ];
+        let correct = [initial[1], initial[0], initial[3], initial[1]];
+        let mut v: Vec<_> = initial.iter().map(|e| coord! { x: e.0, y: e.1 }).collect();
+        let v_correct: Vec<_> = correct.iter().map(|e| coord! { x: e.0, y: e.1 }).collect();
+        assert_eq!(quick_hull_indices(&v), [1, 0, 3, 1]);
+        let res = quick_hull(&mut v);
+        assert_eq!(res.0, v_correct);
+    }
+
+    #[test]
+    fn monotone_chain_matches_quick_hull() {
+        // points with the same x, repeated points, and collinear points
+        let initial = [
+            (1, 0),
+            (0, 1),
+            (0, 0),
+            (2, 2),
+            (1, 1),
+            (0, 2),
+            (2, 0),
+            (0, 0),
+            (2, 1),
+            (2, 2),
+        ];
+        let mut v: Vec<_> = initial.iter().map(|e| coord! { x: e.0, y: e.1 }).collect();
+        let chain = monotone_chain(v.clone());
+        let mut res = quick_hull(&mut v).0;
+        // `quick_hull` closes the ring
+        res.pop();
+        assert_eq!(chain, res);
+        assert_eq!(
+            chain,
+            [
+                coord! { x: 2, y: 0 },
+                coord! { x: 2, y: 2 },
+                coord! { x: 0, y: 2 },
+                coord! { x: 0, y: 0 },
+            ]
+        );
     }
 }
